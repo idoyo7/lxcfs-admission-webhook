@@ -18,8 +18,7 @@ binds inside running containers but not these, and kubelet returns an error
 when `lstat` on an existing bind fails rather than replacing it. Running
 containers look healthy, so the problem only shows up at the next restart.
 
-`--remount` now detaches the ones that belong to a previous daemon. kubelet
-then creates them again when the container restarts.
+`--remount` now detaches the ones whose connection is dead. kubelet then creates them again when the container restarts.
 
 A second defect is fixed in the same release. The hooks found mutated Pods by
 splitting `crictl pods --verbose` text on blank lines, so a Pod with a blank
@@ -31,10 +30,14 @@ created directly with `kubectl apply` has one. Its running containers read
 
 1. Bump the chart and let the DaemonSet roll. The roll itself clears binds
    left behind by earlier rolls too.
-2. On each node, confirm that a single device number is left:
+2. On each node, look for binds that do not belong to the live mount:
    ```sh
-   awk '/volume-subpaths/ && /fuse.lxcfs/ {print $3}' /proc/1/mountinfo | sort | uniq -c
+   awk '$5 == "/var/lib/lxc/lxcfs" {live = $3}
+        /volume-subpaths/ && / fuse.lxcfs / {dev[$5] = $3}
+        END {for (p in dev) if (dev[p] != live) print dev[p], p}' /proc/1/mountinfo
    ```
+   No output is the expected result. A second LXCFS that you run yourself is
+   listed here too; `--remount` leaves it alone as long as it answers.
 
 `hack/repro-stale-subpath.sh` reproduces the failure and checks the fix in a
 throwaway kind cluster.

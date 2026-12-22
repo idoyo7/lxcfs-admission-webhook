@@ -34,7 +34,9 @@ IMAGE="ghcr.io/idoyo7/lxcfs:7.0.0-4"
 EXPECT="broken"
 BUILD=false
 KEEP=false
-CLUSTER="lxcfs-subpath-$$"
+# Random, not $$: a reused PID could name a cluster an earlier --keep left.
+CLUSTER="lxcfs-subpath-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+CREATED=false
 APP_IMAGE="${APP_IMAGE:-busybox:1.37}"
 RESTART_TIMEOUT="${RESTART_TIMEOUT:-60}"
 
@@ -66,7 +68,13 @@ cleanup() {
   if [[ "$KEEP" == true ]]; then
     echo "kept: KUBECONFIG=$KUBECONFIG  (kind delete cluster --name $CLUSTER)"
   else
-    kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+    if [[ "$CREATED" == true ]]; then
+      kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 ||
+        echo "WARN: could not delete kind cluster $CLUSTER" >&2
+    fi
+    if [[ "$BUILD" == true ]]; then
+      docker rmi "$IMAGE" >/dev/null 2>&1 || true
+    fi
     rm -rf "$WORK"
   fi
   exit "$rc"
@@ -85,6 +93,7 @@ if [[ "$BUILD" == true ]]; then
 fi
 
 step "create cluster $CLUSTER"
+CREATED=true
 kind create cluster --name "$CLUSTER" --wait 120s
 docker exec "$NODE" sh -c 'command -v python3 >/dev/null ||
   { apt-get update -qq && apt-get install -y -qq python3-minimal; } >/dev/null 2>&1'
@@ -155,7 +164,8 @@ restart_container() {
   before=$(kubectl get pod victim -o 'jsonpath={.status.containerStatuses[0].restartCount}')
   id=$(docker exec "$NODE" crictl ps -q --name '^app$')
   [[ -n "$id" ]] || lab_fail "could not find the running container"
-  docker exec "$NODE" crictl stop -t 0 "$id" >/dev/null
+  # Explicit, because set -e is off inside a function called from if or ||.
+  docker exec "$NODE" crictl stop -t 0 "$id" >/dev/null || lab_fail "crictl stop failed"
   for ((i = 0; i < RESTART_TIMEOUT; i++)); do
     after=$(kubectl get pod victim -o 'jsonpath={.status.containerStatuses[0].restartCount}')
     state=$(kubectl get pod victim -o 'jsonpath={.status.containerStatuses[0].state.running.startedAt}')
@@ -198,6 +208,8 @@ if restart_container; then
   [[ "$MEM" == "MemTotal: 131072 kB" ]] || RESULT="unvirtualized"
   [[ "$RUNNING_MEM" == "MemTotal: 131072 kB" ]] || RESULT="running container not restored"
 else
+  # Only this error is the bug; anything else says nothing about it.
+  [[ "$WHY" == *"failed to prepare subPath"* ]] || lab_fail "container did not come back, for another reason: $WHY"
   RESULT=broken
   echo "container did not come back within ${RESTART_TIMEOUT}s"
   echo "  $WHY"
