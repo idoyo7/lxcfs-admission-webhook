@@ -21,6 +21,12 @@ containers look healthy, so the problem only shows up at the next restart.
 `--remount` now detaches the ones that belong to a previous daemon. kubelet
 then creates them again when the container restarts.
 
+A second defect is fixed in the same release. The hooks found mutated Pods by
+splitting `crictl pods --verbose` text on blank lines, so a Pod with a blank
+line inside an annotation value was skipped without a message. Every Pod
+created directly with `kubectl apply` has one. Its running containers read
+`ENOTCONN` after a roll. The hooks now read `crictl` JSON.
+
 ### Upgrade steps
 
 1. Bump the chart and let the DaemonSet roll. The roll itself clears binds

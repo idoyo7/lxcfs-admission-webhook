@@ -6,12 +6,17 @@
 #   hack/repro-stale-subpath.sh --image ghcr.io/idoyo7/lxcfs:7.0.0-4 --expect broken
 #   hack/repro-stale-subpath.sh --build --expect fixed
 #
+# An --image that exists in the local docker is loaded into the cluster.
+#
 # What it does:
 #   1. creates a one-node kind cluster and installs only the chart's DaemonSet
 #   2. runs a Pod shaped exactly like one the webhook has mutated
 #   3. control: restarts its container BEFORE any roll; this must work
 #   4. replaces the DaemonSet Pod
-#   5. restarts the container again and reports whether it comes back
+#   5. checks that the still-running container reads LXCFS values again
+#   6. restarts the container and reports whether it comes back
+#
+# "fixed" means both 5 and 6 worked; "broken" means 6 did not.
 #
 # It uses its own kubeconfig, so your current kubectl context is never read
 # or changed. The cluster is deleted on exit unless --keep is given.
@@ -33,7 +38,7 @@ CLUSTER="lxcfs-subpath-$$"
 APP_IMAGE="${APP_IMAGE:-busybox:1.37}"
 RESTART_TIMEOUT="${RESTART_TIMEOUT:-60}"
 
-usage() { sed -n '3,27p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { awk 'NR > 2 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit "${1:-0}"; }
 lab_fail() { echo "LAB ERROR: $*" >&2; exit 2; }
 step() { printf '\n== %s\n' "$*"; }
 
@@ -83,7 +88,7 @@ step "create cluster $CLUSTER"
 kind create cluster --name "$CLUSTER" --wait 120s
 docker exec "$NODE" sh -c 'command -v python3 >/dev/null ||
   { apt-get update -qq && apt-get install -y -qq python3-minimal; } >/dev/null 2>&1'
-if [[ "$BUILD" == true ]]; then
+if docker image inspect "$IMAGE" >/dev/null 2>&1; then
   kind load docker-image "$IMAGE" --name "$CLUSTER"
 fi
 
@@ -134,7 +139,7 @@ done
 kubectl apply -f "$WORK/pod.yaml"
 kubectl wait --for=condition=Ready pod/victim --timeout=120s
 
-mem_total() { kubectl exec victim -- head -1 /proc/meminfo 2>&1 | tr -s ' ' || true; }
+mem_total() { kubectl exec victim -- head -1 /proc/meminfo 2>&1 | tr -s ' ' | tail -n 1 || true; }
 
 subpath_devices() {
   docker exec "$NODE" awk \
@@ -159,8 +164,10 @@ restart_container() {
     fi
     sleep 1
   done
-  WHY=$(kubectl get pod victim -o \
-    'jsonpath={.status.containerStatuses[0].state.waiting.reason}: {.status.containerStatuses[0].state.waiting.message}')
+  # From events, not from the container's waiting reason: kubelet alternates
+  # that between the real error and a generic CrashLoopBackOff.
+  WHY=$(kubectl get events --field-selector involvedObject.name=victim,type=Warning \
+    -o 'jsonpath={range .items[*]}{.reason}: {.message}{"; "}{end}')
   return 1
 }
 
@@ -175,7 +182,8 @@ step "replace the DaemonSet Pod"
 OLD=$(kubectl -n lxcfs get pod -l app=lxcfs-daemonset -o 'jsonpath={.items[0].metadata.name}')
 kubectl -n lxcfs delete pod "$OLD" --timeout=120s
 kubectl -n lxcfs rollout status ds/lxcfs-daemonset --timeout=180s
-echo "running container after the roll: $(mem_total)"
+RUNNING_MEM=$(mem_total)
+echo "running container after the roll: $RUNNING_MEM"
 echo "live mount: $(docker exec "$NODE" awk '$5 == "/var/lib/lxc/lxcfs" {print $3}' /proc/1/mountinfo)"
 echo "volume-subpaths binds:"
 subpath_devices
@@ -188,6 +196,7 @@ if restart_container; then
   subpath_devices
   # Coming back with the node's own /proc is not a fix.
   [[ "$MEM" == "MemTotal: 131072 kB" ]] || RESULT="unvirtualized"
+  [[ "$RUNNING_MEM" == "MemTotal: 131072 kB" ]] || RESULT="running container not restored"
 else
   RESULT=broken
   echo "container did not come back within ${RESTART_TIMEOUT}s"

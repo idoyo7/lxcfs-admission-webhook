@@ -1517,10 +1517,25 @@ crictl_cli() {
   # the guard was dead. Filter on the chart's own opt-out annotation instead --
   # it is set on the DaemonSet pod template, and unlike a label carrying the
   # release name it is the same for every release.
-  pods=$(crictl pods --output table --state ready --verbose |
-    awk -v RS= '/mutating.lxcfs-admission-webhook.io\/status -> mutated/ &&
-                ! /mutating.lxcfs-admission-webhook.io\/enable -> false/ {print $0"\n"}' |
-    awk -F ": " '/^ID:/ {print $2}')
+  #
+  # Read as JSON, not as `--verbose` text. That output separates Pods with a
+  # blank line, but annotation values are printed verbatim, so a value that
+  # contains one -- every Pod made with `kubectl apply` has such a value in
+  # last-applied-configuration -- split the record in two. The Pod's ID and
+  # its "mutated" annotation then landed in different records, and the Pod
+  # was skipped with nothing logged.
+  if ! pods=$(crictl pods --output json --state ready | python3 -c '
+import json, sys
+PREFIX = "mutating.lxcfs-admission-webhook.io/"
+for pod in json.load(sys.stdin).get("items") or []:
+    a = pod.get("annotations") or {}
+    if a.get(PREFIX + "status") == "mutated" and a.get(PREFIX + "enable") != "false":
+        print(pod["id"])
+'); then
+    echo "ERROR: could not list this node's Pods with crictl" >&2
+    [[ "$REMOUNT" == true ]] && REMOUNT_FAILED+=("could not list this node's Pods with crictl")
+    return 1
+  fi
 
   for pod in $pods; do
     if [[ "$BIND_BUDGET_EXHAUSTED" == true ]]; then
