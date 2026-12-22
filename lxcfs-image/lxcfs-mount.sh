@@ -1579,11 +1579,14 @@ docker_cli() {
 cri() {
   local left
   left=$(time_left "$BIND_DEADLINE")
+  ((left > ACTION_TIMEOUT)) && left=$ACTION_TIMEOUT
+  # Checked last: timeout(1) reads 0 as "no limit".
   if ((left <= 0)); then
     return 124
   fi
-  ((left > ACTION_TIMEOUT)) && left=$ACTION_TIMEOUT
-  timeout -k 1 "$left" crictl "$@"
+  # KILL at once. These are read-only queries with nothing to clean up, and
+  # a grace period would come out of the host teardown reserve.
+  timeout -s KILL "$left" crictl "$@"
 }
 
 crictl_cli() {
@@ -1764,8 +1767,9 @@ main() {
       echo "INFO: teardown finished in $((SECONDS - started_at))s of ${UMOUNT_BUDGET}s;" \
            "host mount rung: ${HOST_TEARDOWN_RUNG}"
       if [[ "$BIND_BUDGET_EXHAUSTED" == true ]]; then
-        echo "WARN: ran out of bind-mount budget; ${SKIPPED_BIND_TARGETS} in-container" \
-             "bind mount(s) were left in place. They read ENOTCONN rather than" \
+        echo "WARN: ran out of bind-mount budget; at least ${SKIPPED_BIND_TARGETS}" \
+             "in-container bind mount(s) were left in place, plus those of any" \
+             "container not reached. They read ENOTCONN rather than" \
              "hanging, and the next Pod's postStart --remount replaces them."
       fi
       if ((${#UNTOOLED_CONTAINERS[@]} > 0)); then

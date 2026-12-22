@@ -354,10 +354,11 @@ func TestStartWebhookServer(t *testing.T) {
 	exceptRespBody := "pong"
 	http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	// startWebhookServer listens in a goroutine, so the port may not be open yet.
+	client := &http.Client{Timeout: 5 * time.Second}
 	var resp *http.Response
 	var err error
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		resp, err = http.Get("https://localhost:8443/ping")
+		resp, err = client.Get("https://localhost:8443/ping")
 		if err == nil || time.Now().After(deadline) {
 			break
 		}
