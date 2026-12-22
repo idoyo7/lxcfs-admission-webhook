@@ -1076,7 +1076,7 @@ lxcfs_wait_until_serving() {
 # With the stale bind gone kubelet sees a plain file and binds afresh, so
 # detaching is the whole fix; nothing has to be re-bound here.
 
-# Print "<major:minor> <mount point>" for every mount point whose topmost
+# Print "<major:minor> <mount point> <mount id>" for every mount point whose topmost
 # mount is fuse.lxcfs. Reads the mount table <file> only; it cannot block.
 #
 # Topmost is decided by parentage: a mount stacked on another at the same
@@ -1094,7 +1094,7 @@ top_lxcfs_mounts() {
       for (k in dev)
         if (!(k in covered)) {
           split(k, part, " ")
-          print dev[k], part[2]
+          print dev[k], part[2], part[1]
         }
     }
   ' "$1"
@@ -1136,8 +1136,8 @@ host_umount_lazy_all() {
 # Matching on /pods/<uid>/volume-subpaths/ rather than on /var/lib/kubelet
 # keeps this working on nodes with a relocated kubelet root.
 detach_stale_subpath_binds() {
-  local table live pass dev path rc verdicts
-  local paths=()
+  local table live pass dev path id rc verdicts now
+  local paths=() found=()
 
   table=$(mountinfo_file)
   live=$(top_lxcfs_mounts "$table" | awk -v p="$LXCFS_PATH" '$2 == p { print $1 }')
@@ -1154,7 +1154,8 @@ detach_stale_subpath_binds() {
   # Repeated because each pass uncovers at most one stacked mount per path.
   for ((pass = 0; pass <= MAX_STACKED_MOUNTS; pass++)); do
     paths=()
-    while read -r dev path; do
+    found=()
+    while read -r dev path id; do
       [[ "$path" =~ /pods/[^/]+/volume-subpaths/ && "$dev" != "$live" ]] || continue
 
       if [[ "$verdicts" != *" ${dev}="* ]]; then
@@ -1171,8 +1172,21 @@ detach_stale_subpath_binds() {
         fi
         # Any other status: no verdict, so the next bind of <dev> is asked.
       fi
-      [[ "$verdicts" == *" ${dev}=dead "* ]] && paths+=("$path")
+      [[ "$verdicts" == *" ${dev}=dead "* ]] && found+=("${dev} ${path} ${id}")
     done < <(top_lxcfs_mounts "$table")
+
+    # Probing took time, and umount(8) takes a path, not a mount. Read the
+    # table again and keep only what is still the very same mount, so that a
+    # bind replaced meanwhile is not detached. What remains is the instant
+    # between this read and the umount.
+    if ((${#found[@]} > 0)); then
+      now=$(top_lxcfs_mounts "$table")
+      for path in "${found[@]}"; do
+        [[ $'\n'"$now"$'\n' == *$'\n'"$path"$'\n'* ]] || continue
+        path=${path#* }
+        paths+=("${path% *}")
+      done
+    fi
 
     ((${#paths[@]} == 0)) && return 0
     ((pass == MAX_STACKED_MOUNTS)) && break
@@ -1554,6 +1568,24 @@ docker_cli() {
   done
 }
 
+# Run a container-runtime query and print its output, bounded by whatever is
+# left of the bind-mount budget. For --remount that is a day, so the query's
+# own limit applies.
+#
+# timeout(1) is right here, unlike everywhere else in this file: the client
+# waits on a socket, not on a FUSE mount, so a signal does reach it.
+# Without this a slow containerd could spend, during preStop, the seconds
+# reserved for tearing down the host mount.
+cri() {
+  local left
+  left=$(time_left "$BIND_DEADLINE")
+  if ((left <= 0)); then
+    return 124
+  fi
+  ((left > ACTION_TIMEOUT)) && left=$ACTION_TIMEOUT
+  timeout -k 1 "$left" crictl "$@"
+}
+
 crictl_cli() {
   # prepare crictl connect endpoint
   # https://github.com/kubernetes-sigs/cri-tools/blob/33d7f05e2ad599eb269d468447615b5380191a69/docs/crictl.md?plain=1#L99
@@ -1586,7 +1618,7 @@ crictl_cli() {
   # the daemon and makes every bind on the node stale again.
   local listed=false attempt
   for attempt in 1 2 3; do
-    if pods=$(set -o pipefail; crictl pods --output json --state ready | python3 -c '
+    if pods=$(set -o pipefail; cri pods --output json --state ready | python3 -c '
 import json, sys
 PREFIX = "mutating.lxcfs-admission-webhook.io/"
 for pod in json.load(sys.stdin).get("items") or []:
@@ -1611,7 +1643,13 @@ for pod in json.load(sys.stdin).get("items") or []:
       break
     fi
 
-    containers=$(crictl ps --quiet --pod "$pod")
+    # A Pod can disappear between the listing and this call, so a failure is
+    # reported and skipped rather than failing the hook for the whole node.
+    if ! containers=$(cri ps --quiet --pod "$pod"); then
+      echo "WARN: could not list the containers of Pod ${pod}; skipping it" >&2
+      (($(time_left "$BIND_DEADLINE") <= 0)) && BIND_BUDGET_EXHAUSTED=true
+      continue
+    fi
     for container in $containers; do
       # `crictl inspect` plus a python3 start-up per container is the
       # most expensive step in the loop; stop once the budget is gone.
@@ -1619,7 +1657,12 @@ for pod in json.load(sys.stdin).get("items") or []:
         break
       fi
 
-      pid=$(crictl inspect --output=json "$container" | python3 -c "import sys, json; print(json.load(sys.stdin)['info']['pid'])")
+      if ! pid=$(set -o pipefail; cri inspect --output=json "$container" |
+        python3 -c "import sys, json; print(json.load(sys.stdin)['info']['pid'])" 2>/dev/null); then
+        echo "WARN: could not inspect container ${container}; skipping it" >&2
+        (($(time_left "$BIND_DEADLINE") <= 0)) && BIND_BUDGET_EXHAUSTED=true
+        continue
+      fi
       echo "adjust lxcfs mount in container $container on $(hostname) with crictl"
       lxcfs_mount "$pid"
     done

@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func NewWebhookServer() *WebhookServer {
@@ -352,10 +353,21 @@ func TestStartWebhookServer(t *testing.T) {
 
 	exceptRespBody := "pong"
 	http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
-	resp, err := http.Get("https://localhost:8443/ping")
-	if err != nil {
-		t.Error(err)
+	// startWebhookServer listens in a goroutine, so the port may not be open yet.
+	var resp *http.Response
+	var err error
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		resp, err = http.Get("https://localhost:8443/ping")
+		if err == nil || time.Now().After(deadline) {
+			break
+		}
 	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	respBodyByte, err := io.ReadAll(resp.Body)
 	respBody := string(respBodyByte)
 	if respBody != exceptRespBody {
