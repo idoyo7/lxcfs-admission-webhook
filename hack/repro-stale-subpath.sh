@@ -93,8 +93,8 @@ if [[ "$BUILD" == true ]]; then
 fi
 
 step "create cluster $CLUSTER"
-CREATED=true
 kind create cluster --name "$CLUSTER" --wait 120s
+CREATED=true
 docker exec "$NODE" sh -c 'command -v python3 >/dev/null ||
   { apt-get update -qq && apt-get install -y -qq python3-minimal; } >/dev/null 2>&1'
 if docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -199,6 +199,8 @@ echo "volume-subpaths binds:"
 subpath_devices
 
 step "restart the container after the roll"
+# So that only errors from this restart can count as the bug.
+kubectl delete events --all >/dev/null
 if restart_container; then
   RESULT=fixed
   MEM=$(mem_total)

@@ -1100,10 +1100,22 @@ top_lxcfs_mounts() {
   ' "$1"
 }
 
-# Does a read of <path> end without an error? Not probe_read: that one also
-# fails on an empty file, and LXCFS serves an empty diskstats at times.
-probe_answers() {
-  cat "$1" >/dev/null 2>&1
+# Is the FUSE connection behind <path> dead?
+#   0  alive: the path was read
+#   3  dead: the kernel reports the connection itself as gone
+#   1  this path does not say: it vanished, is a directory, is not readable
+#
+# The errno matters because the answer is applied to every bind of the
+# connection. ENOENT from a Pod deleted a moment ago, or EISDIR from a
+# directory subPath, must not condemn a connection that works.
+probe_connection() {
+  exec python3 -c '
+import errno, os, sys
+try:
+    os.read(os.open(sys.argv[1], os.O_RDONLY), 1)
+except OSError as e:
+    sys.exit(3 if e.errno in (errno.ENOTCONN, errno.ECONNABORTED) else 1)
+' "$1"
 }
 
 # exec, so that run_bounded's child is umount itself and can be killed.
@@ -1117,7 +1129,7 @@ host_umount_lazy_all() {
 #
 # A different device number only says "not the mount at $LXCFS_PATH". It
 # could be a second LXCFS somebody runs on this node, so each foreign
-# connection is read once and only one that returns an error is detached.
+# connection is probed and only one the kernel reports as dead is detached.
 # That is also exactly the set kubelet cannot handle: a bind that still
 # answers but is the wrong file, it replaces by itself.
 #
@@ -1148,15 +1160,16 @@ detach_stale_subpath_binds() {
       if [[ "$verdicts" != *" ${dev}="* ]]; then
         # Through PID 1's root, so the path means the same thing when this
         # script is run from inside the DaemonSet container.
-        run_bounded "$PROBE_TIMEOUT" probe_answers "/proc/1/root${path}"
+        run_bounded "$PROBE_TIMEOUT" probe_connection "/proc/1/root${path}"
         rc=$?
-        if ((rc == 0 || rc == 124)); then
+        if ((rc == 3)); then
+          verdicts+="${dev}=dead "
+        elif ((rc == 0 || rc == 124)); then
           verdicts+="${dev}=keep "
           echo "INFO: leaving volume-subpaths binds of FUSE connection ${dev} alone;" \
                "it is not ${LXCFS_PATH} but $( ((rc == 0)) && echo "still answers" || echo "did not return an error within ${PROBE_TIMEOUT}s")" >&2
-        else
-          verdicts+="${dev}=dead "
         fi
+        # Any other status: no verdict, so the next bind of <dev> is asked.
       fi
       [[ "$verdicts" == *" ${dev}=dead "* ]] && paths+=("$path")
     done < <(top_lxcfs_mounts "$table")
