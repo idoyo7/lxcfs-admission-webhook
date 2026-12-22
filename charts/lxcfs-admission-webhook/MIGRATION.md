@@ -1,5 +1,47 @@
 # Migration guide
 
+## 0.4.3 -> 0.4.4 (mutated containers can restart after a DaemonSet roll)
+
+Image-only: `lxcfs.image.tag` moves from `7.0.0-4` to `7.0.0-5`. No values,
+template or webhook change.
+
+### What broke
+
+After the LXCFS DaemonSet Pod is replaced, a mutated container that later
+restarts (OOM kill, crash, failed liveness probe) cannot start again. It
+stays in `CreateContainerConfigError` until its Pod is deleted.
+
+kubelet keeps its own bind for every `subPath` mount, under
+`/var/lib/kubelet/pods/<uid>/volume-subpaths/`. Those binds survive the roll
+and point at the old daemon's dead FUSE connection. `--remount` repaired the
+binds inside running containers but not these, and kubelet returns an error
+when `lstat` on an existing bind fails rather than replacing it. Running
+containers look healthy, so the problem only shows up at the next restart.
+
+`--remount` now detaches the ones whose connection is dead. kubelet then creates them again when the container restarts.
+
+A second defect is fixed in the same release. The hooks found mutated Pods by
+splitting `crictl pods --verbose` text on blank lines, so a Pod with a blank
+line inside an annotation value was skipped without a message. Every Pod
+created directly with `kubectl apply` has one. Its running containers read
+`ENOTCONN` after a roll. The hooks now read `crictl` JSON.
+
+### Upgrade steps
+
+1. Bump the chart and let the DaemonSet roll. The roll itself clears binds
+   left behind by earlier rolls too.
+2. On each node, look for binds that do not belong to the live mount:
+   ```sh
+   awk '$5 == "/var/lib/lxc/lxcfs" {live = $3}
+        /volume-subpaths/ && / fuse.lxcfs / {dev[$5] = $3}
+        END {for (p in dev) if (dev[p] != live) print dev[p], p}' /proc/1/mountinfo
+   ```
+   No output is the expected result. A second LXCFS that you run yourself is
+   listed here too; `--remount` leaves it alone as long as it answers.
+
+`hack/repro-stale-subpath.sh` reproduces the failure and checks the fix in a
+throwaway kind cluster.
+
 ## 0.4.2 -> 0.4.3 (base images and toolchain refresh)
 
 No values, template or script change. `lxcfs.image.tag` moves from
@@ -818,8 +860,9 @@ you see a `FailedPreStopHook` event.
 - **Clean up `volume-subpaths` binds.** Bind mounts that kubelet made
   *from* a file inside the FUSE mount to a path outside it are separate
   mounts sharing the same superblock. Detaching the mount point does not
-  remove them, and they answer `ENOTCONN` after an abort. kubelet removes
-  them when it tears the referencing Pods down.
+  remove them, and they answer `ENOTCONN` after an abort. From `0.4.4` the
+  next postStart detaches them. On older versions they stay until the Pod is
+  deleted, and a container that restarts before then cannot start.
 - **Find out why the daemon stopped answering.** A wedged mount is an
   image or LXCFS bug, not a transient. Check the image tag against
   *What broke* above.

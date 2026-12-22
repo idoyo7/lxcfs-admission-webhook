@@ -844,7 +844,9 @@ The following one flag are required
 
   --umount            umount fuse.lxcfs filesystem mount in container,
                       then tear down ${LXCFS_PATH} itself
-  --remount           umount fuse.lxcfs filesystem mount in container and remount it
+  --remount           umount fuse.lxcfs filesystem mount in container and remount it,
+                      and detach kubelet's volume-subpaths binds that still
+                      point at a previous daemon
 
 Environment
 
@@ -1054,6 +1056,148 @@ lxcfs_wait_until_serving() {
     echo "==================================================================="
   } >&2
   return 1
+}
+
+# --------------------------------------------------------------------------
+# Stale volume-subpaths binds (--remount)
+# --------------------------------------------------------------------------
+# For every subPath mount the webhook injects, kubelet keeps a bind of its
+# own at <kubelet-root>/pods/<uid>/volume-subpaths/<volume>/<container>/<n>.
+# Those are separate mounts of the same FUSE superblock, so they survive the
+# teardown of $LXCFS_PATH and point at the previous daemon's dead connection
+# after a roll.
+#
+# A running container does not care: lxcfs_remount re-binds inside it. A
+# container that *restarts* does. kubelet finds the path already mounted,
+# lstat()s it to see whether it is the file it wants, gets ENOTCONN, and
+# returns an error instead of replacing it. The container then stays in
+# CreateContainerConfigError until its Pod is deleted.
+#
+# With the stale bind gone kubelet sees a plain file and binds afresh, so
+# detaching is the whole fix; nothing has to be re-bound here.
+
+# Print "<major:minor> <mount point>" for every mount point whose topmost
+# mount is fuse.lxcfs. Reads the mount table <file> only; it cannot block.
+#
+# Topmost is decided by parentage: a mount stacked on another at the same
+# path has that other mount as its parent.
+top_lxcfs_mounts() {
+  awk '
+    {
+      fstype = ""
+      for (i = 7; i <= NF; i++)
+        if ($i == "-") { fstype = $(i + 1); break }
+      covered[$2 " " $5] = 1
+      if (fstype == "fuse.lxcfs") dev[$1 " " $5] = $3
+    }
+    END {
+      for (k in dev)
+        if (!(k in covered)) {
+          split(k, part, " ")
+          print dev[k], part[2]
+        }
+    }
+  ' "$1"
+}
+
+# Is the FUSE connection behind <path> dead?
+#   0  alive: the path was read
+#   3  dead: the kernel reports the connection itself as gone
+#   1  this path does not say: it vanished, is a directory, is not readable
+#
+# The errno matters because the answer is applied to every bind of the
+# connection. ENOENT from a Pod deleted a moment ago, or EISDIR from a
+# directory subPath, must not condemn a connection that works.
+probe_connection() {
+  exec python3 -c '
+import errno, os, sys
+try:
+    os.read(os.open(sys.argv[1], os.O_RDONLY), 1)
+except OSError as e:
+    sys.exit(3 if e.errno in (errno.ENOTCONN, errno.ECONNABORTED) else 1)
+' "$1"
+}
+
+# exec, so that run_bounded's child is umount itself and can be killed.
+host_umount_lazy_all() {
+  exec nsenter -t 1 -m -- umount -l "$@"
+}
+
+# Detach them. Never fails the hook: a leftover here only matters if its
+# container restarts, whereas a failing postStart restarts the daemon and
+# would make every bind on the node stale again.
+#
+# A different device number only says "not the mount at $LXCFS_PATH". It
+# could be a second LXCFS somebody runs on this node, so each foreign
+# connection is probed and only one the kernel reports as dead is detached.
+# That is also exactly the set kubelet cannot handle: a bind that still
+# answers but is the wrong file, it replaces by itself.
+#
+# Matching on /pods/<uid>/volume-subpaths/ rather than on /var/lib/kubelet
+# keeps this working on nodes with a relocated kubelet root.
+detach_stale_subpath_binds() {
+  local table live pass dev path rc verdicts
+  local paths=()
+
+  table=$(mountinfo_file)
+  live=$(top_lxcfs_mounts "$table" | awk -v p="$LXCFS_PATH" '$2 == p { print $1 }')
+  if [[ ! "$live" =~ ^[0-9]+:[0-9]+$ ]]; then
+    echo "WARN: could not identify the live FUSE connection at ${LXCFS_PATH};" \
+         "leaving kubelet's volume-subpaths binds alone" >&2
+    return 0
+  fi
+
+  # Device numbers already probed, as " <dev>=dead" / " <dev>=keep". A
+  # string because this runs under whatever bash the node ships.
+  verdicts=" "
+
+  # Repeated because each pass uncovers at most one stacked mount per path.
+  for ((pass = 0; pass <= MAX_STACKED_MOUNTS; pass++)); do
+    paths=()
+    while read -r dev path; do
+      [[ "$path" =~ /pods/[^/]+/volume-subpaths/ && "$dev" != "$live" ]] || continue
+
+      if [[ "$verdicts" != *" ${dev}="* ]]; then
+        # Through PID 1's root, so the path means the same thing when this
+        # script is run from inside the DaemonSet container.
+        run_bounded "$PROBE_TIMEOUT" probe_connection "/proc/1/root${path}"
+        rc=$?
+        if ((rc == 3)); then
+          verdicts+="${dev}=dead "
+        elif ((rc == 0 || rc == 124)); then
+          verdicts+="${dev}=keep "
+          echo "INFO: leaving volume-subpaths binds of FUSE connection ${dev} alone;" \
+               "it is not ${LXCFS_PATH} but $( ((rc == 0)) && echo "still answers" || echo "did not return an error within ${PROBE_TIMEOUT}s")" >&2
+        fi
+        # Any other status: no verdict, so the next bind of <dev> is asked.
+      fi
+      [[ "$verdicts" == *" ${dev}=dead "* ]] && paths+=("$path")
+    done < <(top_lxcfs_mounts "$table")
+
+    ((${#paths[@]} == 0)) && return 0
+    ((pass == MAX_STACKED_MOUNTS)) && break
+
+    echo "INFO: detaching ${#paths[@]} stale volume-subpaths bind(s) left by a" \
+         "previous LXCFS daemon"
+    # One umount(8) for the batch: a busy node has hundreds of these. Its
+    # exit status does not matter, because kubelet may be removing the same
+    # mounts for a Pod it is deleting; the next pass reads the table.
+    run_bounded "$ACTION_TIMEOUT" host_umount_lazy_all "${paths[@]}"
+    rc=$?
+    if ((rc == 124)); then
+      # It must not wake up later and unmount a path kubelet has bound
+      # again in the meantime. With SIGKILL pending it never returns to
+      # user space, so it cannot issue another umount. $! is still
+      # run_bounded's child. No further pass, for the same reason.
+      kill -KILL "$!" 2>/dev/null
+      break
+    fi
+  done
+
+  echo "WARN: stale volume-subpaths bind(s) could not all be detached. The" \
+       "containers they belong to may fail to restart until their Pods are" \
+       "deleted: ${paths[*]}" >&2
+  return 0
 }
 
 # Which of $LXCFS_TARGETS the canonical mount actually serves on this node.
@@ -1430,10 +1574,37 @@ crictl_cli() {
   # the guard was dead. Filter on the chart's own opt-out annotation instead --
   # it is set on the DaemonSet pod template, and unlike a label carrying the
   # release name it is the same for every release.
-  pods=$(crictl pods --output table --state ready --verbose |
-    awk -v RS= '/mutating.lxcfs-admission-webhook.io\/status -> mutated/ &&
-                ! /mutating.lxcfs-admission-webhook.io\/enable -> false/ {print $0"\n"}' |
-    awk -F ": " '/^ID:/ {print $2}')
+  #
+  # Read as JSON, not as `--verbose` text. That output separates Pods with a
+  # blank line, but annotation values are printed verbatim, so a value that
+  # contains one -- every Pod made with `kubectl apply` has such a value in
+  # last-applied-configuration -- split the record in two. The Pod's ID and
+  # its "mutated" annotation then landed in different records, and the Pod
+  # was skipped with nothing logged.
+  #
+  # Retried, because a failure here fails the postStart hook, which restarts
+  # the daemon and makes every bind on the node stale again.
+  local listed=false attempt
+  for attempt in 1 2 3; do
+    if pods=$(set -o pipefail; crictl pods --output json --state ready | python3 -c '
+import json, sys
+PREFIX = "mutating.lxcfs-admission-webhook.io/"
+for pod in json.load(sys.stdin).get("items") or []:
+    a = pod.get("annotations") or {}
+    if a.get(PREFIX + "status") == "mutated" and a.get(PREFIX + "enable") != "false":
+        print(pod["id"])
+'); then
+      listed=true
+      break
+    fi
+    [[ "$REMOUNT" == true ]] && ((attempt < 3)) || break
+    sleep 2
+  done
+  if [[ "$listed" == false ]]; then
+    echo "ERROR: could not list this node's Pods with crictl" >&2
+    [[ "$REMOUNT" == true ]] && REMOUNT_FAILED+=("could not list this node's Pods with crictl")
+    return 1
+  fi
 
   for pod in $pods; do
     if [[ "$BIND_BUDGET_EXHAUSTED" == true ]]; then
@@ -1511,6 +1682,9 @@ main() {
       # and any future caller must get the same guarantee instead of
       # quietly skipping every container on the node.
       if lxcfs_wait_until_serving; then
+        # Before the container walk, which can take tens of seconds: until
+        # this has run, any mutated container that restarts fails to start.
+        detach_stale_subpath_binds
         lxcfs_survey_sources
       else
         GATE_FAILED=true
