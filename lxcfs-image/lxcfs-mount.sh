@@ -844,7 +844,9 @@ The following one flag are required
 
   --umount            umount fuse.lxcfs filesystem mount in container,
                       then tear down ${LXCFS_PATH} itself
-  --remount           umount fuse.lxcfs filesystem mount in container and remount it
+  --remount           umount fuse.lxcfs filesystem mount in container and remount it,
+                      and detach kubelet's volume-subpaths binds that still
+                      point at a previous daemon
 
 Environment
 
@@ -1054,6 +1056,91 @@ lxcfs_wait_until_serving() {
     echo "==================================================================="
   } >&2
   return 1
+}
+
+# --------------------------------------------------------------------------
+# Stale volume-subpaths binds (--remount)
+# --------------------------------------------------------------------------
+# For every subPath mount the webhook injects, kubelet keeps a bind of its
+# own at <kubelet-root>/pods/<uid>/volume-subpaths/<volume>/<container>/<n>.
+# Those are separate mounts of the same FUSE superblock, so they survive the
+# teardown of $LXCFS_PATH and point at the previous daemon's dead connection
+# after a roll.
+#
+# A running container does not care: lxcfs_remount re-binds inside it. A
+# container that *restarts* does. kubelet finds the path already mounted,
+# lstat()s it to see whether it is the file it wants, gets ENOTCONN, and
+# returns an error instead of replacing it. The container then stays in
+# CreateContainerConfigError until its Pod is deleted.
+#
+# With the stale bind gone kubelet sees a plain file and binds afresh, so
+# detaching is the whole fix; nothing has to be re-bound here.
+
+# Print every volume-subpaths mount point whose TOPMOST mount is fuse.lxcfs
+# on a device other than <minor>.
+#   $1  mount table to read
+#   $2  minor device number of the mount currently serving $LXCFS_PATH
+#
+# The device number is a safe test for "previous daemon": a superblock keeps
+# its number for as long as any mount of it exists, so a stale bind can never
+# share one with the live mount. Matching on the /pods/<uid>/volume-subpaths/
+# part rather than on /var/lib/kubelet keeps this working on nodes with a
+# relocated kubelet root. Text-file parse only; it cannot block.
+stale_subpath_binds() {
+  awk -v live="0:$2" '
+    $5 ~ /\/pods\/[^\/]+\/volume-subpaths\// {
+      fstype = ""
+      for (i = 7; i <= NF; i++)
+        if ($i == "-") { fstype = $(i + 1); break }
+      # Later lines are mounted on top of earlier ones at the same path.
+      stale[$5] = (fstype == "fuse.lxcfs" && $3 != live)
+    }
+    END { for (p in stale) if (stale[p]) print p }
+  ' "$1"
+}
+
+host_umount_lazy_all() {
+  nsenter -t 1 -m -- umount -l "$@"
+}
+
+# Detach them. Never fails the hook: a leftover here only matters if its
+# container restarts, whereas a failing postStart restarts the daemon and
+# would make every bind on the node stale again.
+detach_stale_subpath_binds() {
+  local minor table path pass
+  local paths=()
+
+  minor=$(fuse_minors_for "$LXCFS_PATH" | tail -n 1)
+  if [[ -z "$minor" ]]; then
+    echo "WARN: could not identify the live FUSE connection at ${LXCFS_PATH};" \
+         "leaving kubelet's volume-subpaths binds alone" >&2
+    return 0
+  fi
+  table=$(mountinfo_file)
+
+  # One umount(8) for the whole batch, because a node with many mutated
+  # Pods has hundreds of these. Repeated because each pass uncovers at most
+  # one stacked mount per path. The exit status is ignored on purpose --
+  # kubelet may be removing the same mounts for a Pod it is deleting -- and
+  # the mount table decides instead.
+  for ((pass = 0; pass <= MAX_STACKED_MOUNTS; pass++)); do
+    paths=()
+    while IFS= read -r path; do
+      [[ -n "$path" ]] && paths+=("$path")
+    done < <(stale_subpath_binds "$table" "$minor")
+
+    ((${#paths[@]} == 0)) && return 0
+    ((pass == MAX_STACKED_MOUNTS)) && break
+
+    echo "INFO: detaching ${#paths[@]} stale volume-subpaths bind(s) left by a" \
+         "previous LXCFS daemon"
+    run_bounded "$ACTION_TIMEOUT" host_umount_lazy_all "${paths[@]}"
+  done
+
+  echo "WARN: ${#paths[@]} stale volume-subpaths bind(s) could not be detached." \
+       "The containers they belong to will fail to restart until their Pods are" \
+       "deleted: ${paths[*]}" >&2
+  return 0
 }
 
 # Which of $LXCFS_TARGETS the canonical mount actually serves on this node.
@@ -1511,6 +1598,9 @@ main() {
       # and any future caller must get the same guarantee instead of
       # quietly skipping every container on the node.
       if lxcfs_wait_until_serving; then
+        # Before the container walk, which can take tens of seconds: until
+        # this has run, any mutated container that restarts fails to start.
+        detach_stale_subpath_binds
         lxcfs_survey_sources
       else
         GATE_FAILED=true
