@@ -1,5 +1,17 @@
 # Migration guide
 
+## 0.4.4 -> 0.4.5 (preStop stays inside its budget when containerd is slow)
+
+Image-only: `lxcfs.image.tag` moves from `7.0.0-5` to `7.0.0-6`. No values,
+template or webhook change.
+
+- Every `crictl` call is bounded by what is left of the teardown budget. A
+  slow containerd could previously use up the seconds reserved for detaching
+  `/var/lib/lxc/lxcfs`.
+- A Pod or container that cannot be queried is logged and skipped.
+- Before detaching stale `volume-subpaths` binds, `--remount` reads the mount
+  table again and leaves alone any path whose mount has changed.
+
 ## 0.4.3 -> 0.4.4 (mutated containers can restart after a DaemonSet roll)
 
 Image-only: `lxcfs.image.tag` moves from `7.0.0-4` to `7.0.0-5`. No values,
@@ -32,9 +44,16 @@ created directly with `kubectl apply` has one. Its running containers read
    left behind by earlier rolls too.
 2. On each node, look for binds that do not belong to the live mount:
    ```sh
-   awk '$5 == "/var/lib/lxc/lxcfs" {live = $3}
-        /volume-subpaths/ && / fuse.lxcfs / {dev[$5] = $3}
-        END {for (p in dev) if (dev[p] != live) print dev[p], p}' /proc/1/mountinfo
+   awk '{covered[$2 " " $5] = 1}
+        / fuse.lxcfs / {dev[$1 " " $5] = $3}
+        END {
+          for (k in dev) if (!(k in covered)) {
+            split(k, a, " ")
+            if (a[2] == "/var/lib/lxc/lxcfs") live = dev[k]
+            else if (a[2] ~ /volume-subpaths/) top[a[2]] = dev[k]
+          }
+          for (p in top) if (top[p] != live) print top[p], p
+        }' /proc/1/mountinfo
    ```
    No output is the expected result. A second LXCFS that you run yourself is
    listed here too; `--remount` leaves it alone as long as it answers.
