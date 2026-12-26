@@ -1,5 +1,11 @@
 # Migration guide
 
+## 0.4.5 -> 0.4.6 (webhook 0.1.2 rebuild)
+
+Webhook image only: `appVersion` moves from `0.1.1` to `0.1.2` (Go 1.27.5,
+`alpine:3.25.1`, `k8s.io/*` 0.37.4). No values or template change. The
+`lxcfs` image stays `7.0.0-6`.
+
 ## 0.4.4 -> 0.4.5 (preStop stays inside its budget when containerd is slow)
 
 Image-only: `lxcfs.image.tag` moves from `7.0.0-5` to `7.0.0-6`. No values,
